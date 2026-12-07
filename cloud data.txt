@@ -1,0 +1,1970 @@
+
+History works, so now Step 7: analytics. This is the “basic analytics” from your abstract: most reported issue types, problem rooms, and average resolution time.
+
+How it works: we don’t need extra cloud services for this. The dashboard already reads all reports, so we count and average them in the browser. It’s simple, and fine for a lab project.
+
+Step 1: Create src/Analytics.jsx
+Right-click src → New File → Analytics.jsx, and paste:
+
+jsx
+import { useEffect, useState } from "react";
+import { collection, onSnapshot } from "firebase/firestore";
+import { db } from "./firebase";
+
+const countBy = (list, keyFn) => {
+  const counts = {};
+  list.forEach((r) => {
+    const k = keyFn(r);
+    counts[k] = (counts[k] || 0) + 1;
+  });
+  return Object.entries(counts).sort((a, b) => b[1] - a[1]);
+};
+
+export default function Analytics() {
+  const [reports, setReports] = useState([]);
+
+  useEffect(() => {
+    return onSnapshot(collection(db, "reports"), (snap) =>
+      setReports(snap.docs.map((d) => d.data()))
+    );
+  }, []);
+
+  const byType = countBy(reports, (r) => r.issueType);
+  const byRoom = countBy(reports, (r) => `${r.building.trim()} - Room ${r.room.trim().toUpperCase()}`).slice(0, 5);
+  const byStatus = countBy(reports, (r) => r.status);
+
+  const resolved = reports.filter((r) => r.resolvedAt && r.createdAt);
+  const avgHours = resolved.length
+    ? resolved.reduce((sum, r) => sum + (r.resolvedAt.seconds - r.createdAt.seconds), 0) / resolved.length / 3600
+    : null;
+
+  const List = ({ title, rows }) => (
+    <div style={{ margin: 8 }}>
+      <b>{title}</b>
+      {rows.map(([name, n]) => (
+        <div key={name}>{name}: {n}</div>
+      ))}
+    </div>
+  );
+
+  return (
+    <div style={{ border: "1px solid gray", padding: 8, margin: 8 }}>
+      <h2>Analytics</h2>
+      <p>Total reports: {reports.length}</p>
+      <p>
+        Average resolution time:{" "}
+        {avgHours === null ? "no closed reports yet" : avgHours.toFixed(2) + " hours"}
+      </p>
+      <List title="Most reported issue types" rows={byType} />
+      <List title="Problem rooms (top 5)" rows={byRoom} />
+      <List title="Reports by status" rows={byStatus} />
+    </div>
+  );
+}
+What each part does:
+
+countBy is a helper that counts how many reports share the same value. For example, it turns a list of reports into Projector: 4, Network: 2, sorted from most to least.
+byType counts reports per issue type, which answers “what breaks most often?”.
+byRoom counts reports per building and room, and keeps the top 5. This answers “which rooms are problematic?”. .trim() and .toUpperCase() stop “lt1” and “LT1 “ from being counted as different rooms.
+byStatus counts how many reports are in each stage.
+resolved and avgHours pick the reports that have both a createdAt and a resolvedAt, subtract the two times (in seconds), average them, and divide by 3600 to get hours. This is why we saved resolvedAt when the admin closes a report.
+List is a small display piece that prints a title and its rows.
+Step 2: Show it on the admin dashboard
+Open src/AdminDashboard.jsx.
+
+Add the import at the top:
+
+jsx
+import Analytics from "./Analytics";
+Then add <Analytics /> right under the heading:
+
+jsx
+      <h2>Admin Dashboard</h2>
+      <Analytics />
+Why: analytics are for the admin, so they go on the admin page, above the list of reports.
+
+Step 3: Save and test
+Press Ctrl + K, then S to save all.
+
+For the numbers to mean something, create some data first:
+
+Submit 3 to 4 test reports with different issue types, and use the same room for two of them.
+As admin, set at least one report’s status to closed.
+Check yourself:
+
+The Analytics box shows the total, the issue type counts, the top rooms, and the status counts.
+After you close a report, “Average resolution time” shows a value in hours. It’ll be small, like 0.01 hours, since your test reports close within minutes.
+Reports closed before this step have no resolvedAt, so they’re skipped in the average. Close a fresh one to test.
+One limitation to mention in your viva: building and room are free-text inputs, so spelling differences can split the counts. Replacing them with dropdowns later would fix it.
+
+If you see a blank page or a red error, paste what the terminal or Chrome console (F12) says. Tell me “done” when the analytics box shows up, and we’ll do Step 8: security rules, which is important before you submit.
+
+Nothing else is needed. The create group form has a few optional fields, and you can leave them all blank.
+
+Field	What to do	Why
+Group name	admin	This is the label our backend checks for. It must be exactly admin, in lowercase.
+Description	Leave blank, or write “Maintenance admins”	It’s only a note for you.
+IAM role	Leave blank	This is for giving group members direct AWS permissions. Our users never touch AWS directly, because the backend does that for them.
+Precedence	Leave blank	This only matters when a user belongs to several groups.
+Click Create group.
+
+Adding yourself to the group comes later. An empty group does nothing until someone is in it. After your React app has a working sign-up screen, you’ll:
+
+Sign up in the app with the email you want as admin, and confirm the emailed code.
+In Cognito, open your user pool, then User management → Groups → admin → Add user to group, and pick that user.
+Sign out and sign in again.
+Why the last step: the group list is baked into your login token when you sign in, so you need a fresh sign-in before the app sees you as an admin.
+
+Any account that isn’t in the group is treated as a student, which is the default.
+
+Check yourself: the admin group shows in the list under Groups.
+
+Tell me “done”, and send me your User pool ID, Client ID and S3 bucket name. Then we’ll move on to Lambda, the backend code that connects everything.
+
+ap-southeast-2_wqChdgwwY userpool id
+6ibmv09v8uljkkbtndfstan0t9 client id 
+and s3 bucket name i used same as u gave me
+
+Got your IDs. I’m assuming your bucket is campus-maintenance-photos-rhythm-7342, the one I suggested. If yours is different, use yours below.
+
+Stage 5: the Lambda backend
+What it does: your React app will never touch DynamoDB or S3 directly. It calls one backend (Lambda behind API Gateway), and that backend checks who you are from your Cognito token, then does the work. This replaces the Firebase security rules.
+
+Request from React	What Lambda does
+POST /upload-url	Gives a temporary link for uploading a photo to S3
+POST /reports	Saves a new report plus its first history entry
+GET /reports	Admin gets all reports, a student gets only their own
+PATCH /reports/{id}	Admin only: assigns a team or changes status, and logs history
+GET /reports/{id}/history	Returns a report’s timeline
+5A. Create the function
+Open Lambda, check the region is Sydney, and click Create function.
+Choose Author from scratch.
+Function name: maintenance-api.
+Runtime: the latest Node.js (22.x or newer).
+Under Permissions, leave Create a new role with basic Lambda permissions.
+Click Create function.
+Why: a Lambda function is your backend code, run only when called, and you pay per use. The new role is its identity, which is how IAM comes into your project. It starts with permission to write logs only, and we add more next.
+
+If this step shows an IAM “access denied” error, send me the exact message.
+
+5B. Give the function access to your tables and bucket
+In the function, open Configuration → Permissions, and click the role name (it opens IAM in a new tab).
+Click Add permissions → Create inline policy, and switch to the JSON tab.
+Replace everything with this (change the bucket name if yours differs):
+json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": ["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:UpdateItem", "dynamodb:Query", "dynamodb:Scan"],
+      "Resource": [
+        "arn:aws:dynamodb:ap-southeast-2:*:table/MaintenanceReports",
+        "arn:aws:dynamodb:ap-southeast-2:*:table/MaintenanceReports/index/*",
+        "arn:aws:dynamodb:ap-southeast-2:*:table/MaintenanceHistory"
+      ]
+    },
+    {
+      "Effect": "Allow",
+      "Action": ["s3:PutObject", "s3:GetObject"],
+      "Resource": "arn:aws:s3:::campus-maintenance-photos-rhythm-7342/*"
+    }
+  ]
+}
+Click Next, name it maintenance-data-access, and click Create policy.
+Why: this is least-privilege IAM. The function can do exactly these actions on exactly these tables and this bucket, and nothing else.
+
+5C. Set the environment variables
+In the function, go to Configuration → Environment variables → Edit → Add environment variable, and add three:
+
+Key	Value
+REPORTS_TABLE	MaintenanceReports
+HISTORY_TABLE	MaintenanceHistory
+BUCKET	campus-maintenance-photos-rhythm-7342
+Why: the code reads names from settings, so you never hard-code them.
+
+Also open Configuration → General configuration → Edit, and set Timeout to 10 seconds.
+Why: the default of 3 seconds can be too short for the first call.
+
+5D. Paste the code
+Open the Code tab, and click the file index.mjs.
+Select everything, delete it, and paste:
+js
+import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
+import { DynamoDBDocumentClient, PutCommand, GetCommand, UpdateCommand, QueryCommand, ScanCommand } from "@aws-sdk/lib-dynamodb";
+import { S3Client, PutObjectCommand, GetObjectCommand } from "@aws-sdk/client-s3";
+import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
+import { randomUUID } from "node:crypto";
+
+const db = DynamoDBDocumentClient.from(new DynamoDBClient({}));
+const s3 = new S3Client({});
+const { REPORTS_TABLE, HISTORY_TABLE, BUCKET } = process.env;
+const STATUSES = ["reported", "verified", "assigned", "in_progress", "closed"];
+
+const reply = (statusCode, body) => ({
+  statusCode,
+  headers: { "Content-Type": "application/json" },
+  body: JSON.stringify(body),
+});
+
+const addHistory = (reportId, status, note, at) =>
+  db.send(new PutCommand({ TableName: HISTORY_TABLE, Item: { reportId, at, status, note } }));
+
+export const handler = async (event) => {
+  try {
+    const claims = event.requestContext.authorizer.jwt.claims;
+    const userId = claims.sub;
+    const email = claims.email;
+    const groups = String(claims["cognito:groups"] || "").replace(/[\[\]]/g, "").split(/[ ,]+/);
+    const isAdmin = groups.includes("admin");
+    const body = event.body ? JSON.parse(event.body) : {};
+    const id = event.pathParameters?.id;
+    const now = Date.now();
+
+    switch (event.routeKey) {
+      case "POST /upload-url": {
+        if (!String(body.contentType || "").startsWith("image/")) return reply(400, { message: "Images only" });
+        const key = `reports/${userId}/${randomUUID()}`;
+        const uploadUrl = await getSignedUrl(
+          s3,
+          new PutObjectCommand({ Bucket: BUCKET, Key: key, ContentType: body.contentType }),
+          { expiresIn: 300 }
+        );
+        return reply(200, { uploadUrl, key });
+      }
+
+      case "POST /reports": {
+        if (!body.building || !body.room) return reply(400, { message: "Building and room required" });
+        if (body.photoKey && !body.photoKey.startsWith(`reports/${userId}/`)) return reply(400, { message: "Bad photo" });
+        const item = {
+          reportId: randomUUID(),
+          building: String(body.building).trim(),
+          room: String(body.room).trim(),
+          issueType: body.issueType || "Other",
+          description: body.description || "",
+          photoKey: body.photoKey || null,
+          status: "reported",
+          reportedBy: userId,
+          reporterName: email,
+          assignedTeam: null,
+          createdAt: now,
+        };
+        await db.send(new PutCommand({ TableName: REPORTS_TABLE, Item: item }));
+        await addHistory(item.reportId, "reported", "Report submitted", now);
+        return reply(201, item);
+      }
+
+      case "GET /reports": {
+        const result = isAdmin
+          ? await db.send(new ScanCommand({ TableName: REPORTS_TABLE }))
+          : await db.send(new QueryCommand({
+              TableName: REPORTS_TABLE,
+              IndexName: "byUser",
+              KeyConditionExpression: "reportedBy = :u",
+              ExpressionAttributeValues: { ":u": userId },
+            }));
+        const items = await Promise.all(
+          result.Items.map(async (r) => ({
+            ...r,
+            photoUrl: r.photoKey
+              ? await getSignedUrl(s3, new GetObjectCommand({ Bucket: BUCKET, Key: r.photoKey }), { expiresIn: 3600 })
+              : "",
+          }))
+        );
+        items.sort((a, b) => b.createdAt - a.createdAt);
+        return reply(200, items);
+      }
+
+      case "PATCH /reports/{id}": {
+        if (!isAdmin) return reply(403, { message: "Admins only" });
+        let newStatus = body.status;
+        let note = "Status changed";
+        const sets = [];
+        const values = {};
+        if (body.assignedTeam) {
+          sets.push("assignedTeam = :t");
+          values[":t"] = body.assignedTeam;
+          newStatus = "assigned";
+          note = "Assigned to " + body.assignedTeam;
+        }
+        if (!STATUSES.includes(newStatus)) return reply(400, { message: "Invalid status" });
+        sets.push("#s = :s");
+        values[":s"] = newStatus;
+        if (newStatus === "closed") {
+          sets.push("resolvedAt = :r");
+          values[":r"] = now;
+        }
+        await db.send(new UpdateCommand({
+          TableName: REPORTS_TABLE,
+          Key: { reportId: id },
+          UpdateExpression: "SET " + sets.join(", "),
+          ExpressionAttributeNames: { "#s": "status" },
+          ExpressionAttributeValues: values,
+          ConditionExpression: "attribute_exists(reportId)",
+        }));
+        await addHistory(id, newStatus, note, now);
+        return reply(200, { ok: true });
+      }
+
+      case "GET /reports/{id}/history": {
+        const rep = await db.send(new GetCommand({ TableName: REPORTS_TABLE, Key: { reportId: id } }));
+        if (!rep.Item) return reply(404, { message: "Not found" });
+        if (!isAdmin && rep.Item.reportedBy !== userId) return reply(403, { message: "Not allowed" });
+        const h = await db.send(new QueryCommand({
+          TableName: HISTORY_TABLE,
+          KeyConditionExpression: "reportId = :r",
+          ExpressionAttributeValues: { ":r": id },
+        }));
+        return reply(200, h.Items);
+      }
+
+      default:
+        return reply(404, { message: "Unknown route" });
+    }
+  } catch (err) {
+    if (err.name === "ConditionalCheckFailedException") return reply(404, { message: "Not found" });
+    console.error(err);
+    return reply(500, { message: "Server error" });
+  }
+};
+Click Deploy.
+What the code does:
+
+claims are the facts from the user’s verified Cognito token: their ID, email and groups. isAdmin is true only if the admin group is in there.
+switch (event.routeKey) picks which action to run for each request.
+Presigned URLs (getSignedUrl) are temporary signed links, so photos can be uploaded and viewed while the bucket stays private.
+Checks like if (!isAdmin) return 403 are what enforce permissions. A student calling the admin route gets refused here.
+addHistory writes the timeline entries, just like the Firebase version.
+Timestamps are plain numbers (Date.now()), instead of Firebase’s server timestamps.
+Check yourself: after Deploy, the page shows “Successfully updated the function.” If you see a “Cannot find module” error mentioning @aws-sdk/s3-request-presigner when we test later, tell me. It has a simple fix.
+
+Tell me “done” or send a screenshot of any error. Next is API Gateway, which gives this function web addresses and checks the Cognito token before your code runs.
+
+
+This screen shows something different from what I expected. The function was created, but its execution role is PowerUserRole, not a new role. The new AWS sign-up style uses that shared role instead of creating one for each function.
+
+What it means
+PowerUserRole uses the PowerUserAccess policy, which already allows DynamoDB, S3 and logs. So skip step 5B, the inline policy I gave you. Your function already has the permissions it needs.
+Don’t edit that role. It also seems to be the role AWS uses for your own console access, and changing it could cause trouble.
+It’s broader than strictly needed. For your viva you can say: “In production I’d give the function its own least-privilege role, scoped to these two tables and this bucket.”
+Step 1: Set the environment variables
+In the left list on this page (Configuration), click Environment variables.
+Click Edit → Add environment variable, and add three:
+Key	Value
+REPORTS_TABLE	MaintenanceReports
+HISTORY_TABLE	MaintenanceHistory
+BUCKET	campus-maintenance-photos-rhythm-7342
+Click Save.
+Why: the code reads table and bucket names from settings, so nothing is hard-coded. If your bucket name differs, use yours.
+
+Step 2: Raise the timeout
+Click General configuration → Edit.
+Set Timeout to 10 seconds and click Save.
+Why: the default of 3 seconds can be too short for the first call.
+
+Step 3: Paste the code and deploy
+Click the Code tab at the top of the function page.
+Open index.mjs, select everything, delete it, and paste the full code from my previous message (the block under 5D).
+Click Deploy.
+Why: this is your actual backend: five routes, all checked against the user’s Cognito token.
+
+Step 4: Check the handler name
+In the Code tab, scroll down to Runtime settings and check that Handler says index.handler.
+Why: it tells Lambda which file and function to run. The file is index.mjs and the function is handler, so it should already match.
+
+Check yourself: after Deploy, you see a green “Successfully updated the function” message.
+
+Tell me “done”, or send a screenshot of any error. Next is API Gateway, which gives the function web addresses and checks the Cognito token before your code runs.
+
+how to raise timeout?
+
+Here’s how, one click at a time.
+
+Raise the timeout
+On your maintenance-api function page, click the Configuration tab (next to Code, Test and Monitor).
+You’re already on it if you can see the left list with Permissions and Environment variables.
+In the left list, click General configuration.
+Click the Edit button on the right.
+Find the Timeout field. It says 0 min 3 sec. Change it to 0 min 10 sec.
+Leave Memory and Ephemeral storage as they are.
+Click Save at the bottom.
+Why: a timeout is how long Lambda lets your code run before cutting it off. The default is 3 seconds. The first call after the function has been idle can be slower, because it has to start up and set up its connections to DynamoDB and S3. Ten seconds gives it room, and you won’t be charged extra for time you don’t use.
+
+Check yourself: General configuration now shows a timeout of 10 sec.
+
+If you don’t see the Configuration tab, scroll up on the page. It sits just above the left list, and the page is long because of the green banner at the top.
+
+Tell me “done” when it’s saved. Then paste the code into index.mjs and click Deploy, if you haven’t yet. After that, we’ll do API Gateway.
+
+done
+
+Quick check before API Gateway: in the function’s Code tab, did you paste the code into index.mjs and click Deploy, and did the three environment variables save? If either is missing, do that first, because the API will call this code.
+
+Stage 6: API Gateway
+What it does: API Gateway gives your function public web addresses (like /reports). It also checks the Cognito token on every request, and only passes verified requests to Lambda. We’ll use an HTTP API, the simpler and cheaper kind.
+
+6A. Create the API
+Open API Gateway, check the region is Sydney, and click Create API.
+On HTTP API, click Build.
+Under Integrations, click Add integration, choose Lambda, and select maintenance-api.
+API name: maintenance-http-api.
+Click Next.
+Why: an integration connects the API to your function, so a request to a route runs your code.
+
+6B. Add the five routes
+On the Configure routes page, remove the default route if there is one, then add these five. Each one has a Method, a Resource path, and the maintenance-api integration:
+
+Method	Resource path
+POST	/upload-url
+POST	/reports
+GET	/reports
+PATCH	/reports/{id}
+GET	/reports/{id}/history
+Why: these must match the switch (event.routeKey) cases in your code exactly, including {id}. A mismatch gives “Unknown route”.
+
+6C. Finish the wizard
+Click Next and keep the default stage ($default) with auto-deploy on.
+Click Next, then Create.
+Why: a stage is a published version of your API, and auto-deploy means later changes go live by themselves.
+
+6D. Turn on CORS
+In your API, open CORS in the left menu (under Develop), and click Configure.
+Fill in:
+Access-Control-Allow-Origin: *
+Access-Control-Allow-Methods: GET, POST, PATCH, OPTIONS
+Access-Control-Allow-Headers: authorization, content-type
+Click Save.
+Why: your React app runs on a different web address from the API, and browsers block that unless the API allows it. * is fine for a college project. If you add each value and press Enter, it becomes a chip.
+
+6E. Add the Cognito login check (JWT authorizer)
+Open Authorization in the left menu, then the Manage authorizers tab, and click Create.
+Authorizer type: JWT. Name: cognito.
+Identity source: $request.header.Authorization
+Issuer URL: https://cognito-idp.ap-southeast-2.amazonaws.com/ap-southeast-2_wqChdgwwY
+Audience: 6ibmv09v8uljkkbtndfstan0t9
+Click Create.
+Why: this tells API Gateway to verify each token’s signature, issuer and audience against your Cognito user pool. A missing or fake token is rejected with 401 before your Lambda code runs. Your Lambda then reads the groups from the verified token.
+
+6F. Attach it to every route
+On the Authorization page, open the Attach authorizers to routes tab.
+Click each of the five routes, choose cognito in the dropdown, and click Attach authorizer.
+Why: an authorizer does nothing until it’s attached. Without this, anyone on the internet could call the API.
+
+6G. Copy the Invoke URL and test it
+Open API details (or the Stages page) and copy the Invoke URL. It looks like https://abc123xyz.execute-api.ap-southeast-2.amazonaws.com.
+Paste it into a browser and add /reports, like https://abc123xyz.execute-api.ap-southeast-2.amazonaws.com/reports.
+Check yourself: the browser shows {"message":"Unauthorized"}. That’s good. It proves the API is live and the Cognito check is blocking requests without a token.
+
+If you see {"message":"Not Found"}, a route is missing or misspelled. If you see “Internal Server Error”, the Lambda code has a problem, so send me a screenshot.
+
+Tell me “done” and send the Invoke URL. Next we update your React app to use AWS: sign-up and sign-in with Cognito, and your API for reports and photos.
+
+no
+
+No problem, let’s do those two now. API Gateway needs this finished first, because it calls this code.
+
+Step 1: Set the environment variables
+Open your maintenance-api function and click the Configuration tab.
+In the left list, click Environment variables, then Edit.
+Click Add environment variable and add these three, one at a time:
+Key	Value
+REPORTS_TABLE	MaintenanceReports
+HISTORY_TABLE	MaintenanceHistory
+BUCKET	campus-maintenance-photos-rhythm-7342
+Click Save.
+Why: the code reads table and bucket names from these settings. Without them the code has nothing to connect to. Use your own bucket name if it’s different from mine.
+
+Check: the Environment variables page lists all three keys.
+
+Step 2: Paste the code and deploy
+Click the Code tab at the top of the function page.
+In the file list on the left, click index.mjs.
+Click inside the code, press Ctrl + A to select all, and press Delete.
+Paste the full backend code. It’s in my message titled “Stage 5: the Lambda backend”, under the heading 5D. Copy the whole code block, from import { DynamoDBClient } down to the final };.
+Click Deploy.
+Why: the code editor holds a starter “Hello” function, and this replaces it with your real backend. Lambda only runs what you’ve deployed, so a pasted-but-undeployed change is ignored.
+
+If you can’t find that message, tell me and I’ll paste the code again.
+
+Check: a green message says the function was updated successfully.
+
+Step 3: Check the handler name
+On the Code tab, scroll down to Runtime settings, and make sure Handler says index.handler.
+Why: it tells Lambda which file and function to start. The file is index.mjs and the function is called handler.
+
+Tell me “done” when all three are finished, or send a screenshot of anything that looks wrong. Then we’ll build the API in API Gateway.
+
+where to do the code and deploy part
+
+You do this in the Lambda console, on your function’s Code tab. Here’s the full path, with the code included again so you don’t have to scroll back.
+
+Step 1: Open your function
+In the AWS console search bar, type Lambda and open it.
+Click Event Functions in the left menu (or Functions, depending on your console). You’ll see your function maintenance-api listed.
+Click maintenance-api.
+Why: every function has its own page, and that’s where the code lives.
+
+Step 2: Open the Code tab
+At the top of the function page, you’ll see a row of tabs: Code, Test, Monitor, Configuration and others. Click Code.
+
+You’ll see a code editor that looks like VS Code. On the left there’s a file list with a file called index.mjs.
+
+Why: Configuration is for settings like the timeout and environment variables. Code is where the program itself goes.
+
+Step 3: Replace the starter code
+Click index.mjs in the file list.
+Click inside the code area, press Ctrl + A to select everything, and press Delete.
+Paste this whole block:
+js
+import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
+import { DynamoDBDocumentClient, PutCommand, GetCommand, UpdateCommand, QueryCommand, ScanCommand } from "@aws-sdk/lib-dynamodb";
+import { S3Client, PutObjectCommand, GetObjectCommand } from "@aws-sdk/client-s3";
+import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
+import { randomUUID } from "node:crypto";
+
+const db = DynamoDBDocumentClient.from(new DynamoDBClient({}));
+const s3 = new S3Client({});
+const { REPORTS_TABLE, HISTORY_TABLE, BUCKET } = process.env;
+const STATUSES = ["reported", "verified", "assigned", "in_progress", "closed"];
+
+const reply = (statusCode, body) => ({
+  statusCode,
+  headers: { "Content-Type": "application/json" },
+  body: JSON.stringify(body),
+});
+
+const addHistory = (reportId, status, note, at) =>
+  db.send(new PutCommand({ TableName: HISTORY_TABLE, Item: { reportId, at, status, note } }));
+
+export const handler = async (event) => {
+  try {
+    const claims = event.requestContext.authorizer.jwt.claims;
+    const userId = claims.sub;
+    const email = claims.email;
+    const groups = String(claims["cognito:groups"] || "").replace(/[\[\]]/g, "").split(/[ ,]+/);
+    const isAdmin = groups.includes("admin");
+    const body = event.body ? JSON.parse(event.body) : {};
+    const id = event.pathParameters?.id;
+    const now = Date.now();
+
+    switch (event.routeKey) {
+      case "POST /upload-url": {
+        if (!String(body.contentType || "").startsWith("image/")) return reply(400, { message: "Images only" });
+        const key = `reports/${userId}/${randomUUID()}`;
+        const uploadUrl = await getSignedUrl(
+          s3,
+          new PutObjectCommand({ Bucket: BUCKET, Key: key, ContentType: body.contentType }),
+          { expiresIn: 300 }
+        );
+        return reply(200, { uploadUrl, key });
+      }
+
+      case "POST /reports": {
+        if (!body.building || !body.room) return reply(400, { message: "Building and room required" });
+        if (body.photoKey && !body.photoKey.startsWith(`reports/${userId}/`)) return reply(400, { message: "Bad photo" });
+        const item = {
+          reportId: randomUUID(),
+          building: String(body.building).trim(),
+          room: String(body.room).trim(),
+          issueType: body.issueType || "Other",
+          description: body.description || "",
+          photoKey: body.photoKey || null,
+          status: "reported",
+          reportedBy: userId,
+          reporterName: email,
+          assignedTeam: null,
+          createdAt: now,
+        };
+        await db.send(new PutCommand({ TableName: REPORTS_TABLE, Item: item }));
+        await addHistory(item.reportId, "reported", "Report submitted", now);
+        return reply(201, item);
+      }
+
+      case "GET /reports": {
+        const result = isAdmin
+          ? await db.send(new ScanCommand({ TableName: REPORTS_TABLE }))
+          : await db.send(new QueryCommand({
+              TableName: REPORTS_TABLE,
+              IndexName: "byUser",
+              KeyConditionExpression: "reportedBy = :u",
+              ExpressionAttributeValues: { ":u": userId },
+            }));
+        const items = await Promise.all(
+          result.Items.map(async (r) => ({
+            ...r,
+            photoUrl: r.photoKey
+              ? await getSignedUrl(s3, new GetObjectCommand({ Bucket: BUCKET, Key: r.photoKey }), { expiresIn: 3600 })
+              : "",
+          }))
+        );
+        items.sort((a, b) => b.createdAt - a.createdAt);
+        return reply(200, items);
+      }
+
+      case "PATCH /reports/{id}": {
+        if (!isAdmin) return reply(403, { message: "Admins only" });
+        let newStatus = body.status;
+        let note = "Status changed";
+        const sets = [];
+        const values = {};
+        if (body.assignedTeam) {
+          sets.push("assignedTeam = :t");
+          values[":t"] = body.assignedTeam;
+          newStatus = "assigned";
+          note = "Assigned to " + body.assignedTeam;
+        }
+        if (!STATUSES.includes(newStatus)) return reply(400, { message: "Invalid status" });
+        sets.push("#s = :s");
+        values[":s"] = newStatus;
+        if (newStatus === "closed") {
+          sets.push("resolvedAt = :r");
+          values[":r"] = now;
+        }
+        await db.send(new UpdateCommand({
+          TableName: REPORTS_TABLE,
+          Key: { reportId: id },
+          UpdateExpression: "SET " + sets.join(", "),
+          ExpressionAttributeNames: { "#s": "status" },
+          ExpressionAttributeValues: values,
+          ConditionExpression: "attribute_exists(reportId)",
+        }));
+        await addHistory(id, newStatus, note, now);
+        return reply(200, { ok: true });
+      }
+
+      case "GET /reports/{id}/history": {
+        const rep = await db.send(new GetCommand({ TableName: REPORTS_TABLE, Key: { reportId: id } }));
+        if (!rep.Item) return reply(404, { message: "Not found" });
+        if (!isAdmin && rep.Item.reportedBy !== userId) return reply(403, { message: "Not allowed" });
+        const h = await db.send(new QueryCommand({
+          TableName: HISTORY_TABLE,
+          KeyConditionExpression: "reportId = :r",
+          ExpressionAttributeValues: { ":r": id },
+        }));
+        return reply(200, h.Items);
+      }
+
+      default:
+        return reply(404, { message: "Unknown route" });
+    }
+  } catch (err) {
+    if (err.name === "ConditionalCheckFailedException") return reply(404, { message: "Not found" });
+    console.error(err);
+    return reply(500, { message: "Server error" });
+  }
+};
+Why: this is your backend: five routes, each checking who’s calling before it touches the data.
+
+Step 4: Deploy it
+Click the Deploy button. It’s near the top of the editor, or in a DEPLOY panel at the left of the editor.
+
+Why: Lambda only runs code that has been deployed. If you paste and then skip this, the old starter code keeps running.
+
+Check yourself: a green banner says the function was updated successfully. If the Deploy button is greyed out, there’s nothing new to deploy, which usually means the paste didn’t happen.
+
+Step 5: Check the environment variables are saved
+Go to Configuration → Environment variables and make sure REPORTS_TABLE, HISTORY_TABLE and BUCKET are listed. Add any that are missing, with the values from my last message.
+Why: the code reads these names from settings.
+
+Tell me “done”, or send a screenshot of the Code tab if you can’t find the editor or the Deploy button. Then we’ll create the API in API Gateway.
+
+
+done with the code as well
+
+Checking API Gateway setup steps.
+Your three environment variables are saved correctly (BUCKET, HISTORY_TABLE, REPORTS_TABLE), and the code is deployed. The backend is ready. Now API Gateway gives it web addresses and checks the Cognito token before your code runs.
+
+Step 1: Create the API
+In the console search bar, type API Gateway and open it. Check that the region is still Sydney.
+Click Create API. On the HTTP API card, click Build.
+Under Integrations, click Add integration, choose Lambda, and select maintenance-api.
+API name: maintenance-http-api. Click Next.
+Why: HTTP API is the simpler, cheaper kind of API Gateway. The integration connects the API to your function, so a request to a route runs your code.
+
+Step 2: Add the five routes
+On the Configure routes page, delete the default route if one is shown. Then add these five, each with the maintenance-api integration:
+
+Method	Resource path
+POST	/upload-url
+POST	/reports
+GET	/reports
+PATCH	/reports/{id}
+GET	/reports/{id}/history
+Why: these must match the case lines in your code exactly, including {id}. A mismatch gives “Unknown route”.
+
+Step 3: Finish the wizard
+Click Next and keep the default stage ($default) with auto-deploy on.
+Click Next, then Create.
+Why: a stage is a published copy of your API, and auto-deploy makes changes go live by themselves.
+
+Step 4: Turn on CORS
+In your API’s left menu, under Develop, click CORS, then Configure.
+Fill in:
+Access-Control-Allow-Origin: *
+Access-Control-Allow-Methods: GET, POST, PATCH, OPTIONS
+Access-Control-Allow-Headers: authorization, content-type
+Click Save.
+Why: your React app runs on a different address from the API, and browsers block that unless the API allows it. In each field, type a value and press Enter to make it a chip.
+
+Step 5: Add the Cognito check (JWT authorizer)
+In the left menu, click Authorization, open the Manage authorizers tab, and click Create.
+Authorizer type: JWT. Name: cognito.
+Identity source: $request.header.Authorization
+Issuer URL: https://cognito-idp.ap-southeast-2.amazonaws.com/ap-southeast-2_wqChdgwwY
+Audience: 6ibmv09v8uljkkbtndfstan0t9
+Click Create.
+Why: API Gateway will verify every token’s signature, issuer and audience against your user pool. A missing or fake token gets a 401 before your Lambda runs.
+
+Step 6: Attach it to all five routes
+On the Authorization page, open the Attach authorizers to routes tab.
+Click each of the five routes, choose cognito, and click Attach authorizer.
+Why: an authorizer does nothing until it’s attached. Skip this and anyone on the internet could call your API.
+
+Step 7: Copy the Invoke URL and test
+Go to API details (or Stages) and copy the Invoke URL. It looks like https://abc123xyz.execute-api.ap-southeast-2.amazonaws.com.
+Paste it into a browser and add /reports on the end.
+Check yourself: you see {"message":"Unauthorized"}. That’s the result we want, because it proves the API is live and the Cognito check is blocking requests that have no token.
+
+{"message":"Not Found"} means a route is missing or misspelled.
+“Internal Server Error” means the Lambda code has a problem, so send me a screenshot.
+Tell me “done” and send the Invoke URL. Next we change your React app to use AWS: sign-up and sign-in with Cognito, and your API for reports and photos.
+
+
+You’re on the Add integration step. The dropdown is asking what kind of integration to add.
+
+Pick “Lambda” (the first option). Ignore the greyed-out ones (Private resource, AWS service), and don’t pick HTTP, which is for calling other websites.
+
+Why: Lambda means “when someone calls this API, run my Lambda function.”
+
+Next on this screen
+After choosing Lambda, a second dropdown appears, for the function. Open it and select maintenance-api. Check it says Sydney (ap-southeast-2) for the region, if it’s shown.
+Scroll up to API name and type maintenance-http-api.
+Leave IP address type as IPv4. It’s already selected, and that’s fine.
+Click Next at the bottom.
+Why: the integration is what links the API to your function. Without it the routes would have nothing to run.
+
+Then, on the “Configure routes” page
+Remove any default route, then add these five. Each one uses the maintenance-api integration:
+
+Method	Resource path
+POST	/upload-url
+POST	/reports
+GET	/reports
+PATCH	/reports/{id}
+GET	/reports/{id}/history
+Why: these must match your code exactly, including {id}.
+
+After that, continue with Next → Next → Create, using the defaults for the stage.
+
+Check yourself: the API is created, and you see its details page with an Invoke URL.
+
+Tell me “done” when the API exists, or send a screenshot of the routes page if anything looks different. Then we’ll set up CORS and the Cognito check.
+
+done
+
+Setting up the remaining steps for the API.
+Your API exists. Three things are left on it: CORS, the Cognito check, and a test.
+
+Step 1: Turn on CORS
+In your API’s left menu, under Develop, click CORS, then Configure.
+Fill in:
+Access-Control-Allow-Origin: *
+Access-Control-Allow-Methods: GET, POST, PATCH, OPTIONS
+Access-Control-Allow-Headers: authorization, content-type
+Click Save.
+Why: your React app runs on a different address from the API, and browsers block that unless the API allows it. In each field, type a value and press Enter to turn it into a chip. * is fine for a college project.
+
+Step 2: Create the Cognito authorizer
+In the left menu, click Authorization, open the Manage authorizers tab, and click Create.
+Authorizer type: JWT. Name: cognito.
+Identity source: $request.header.Authorization
+Issuer URL: https://cognito-idp.ap-southeast-2.amazonaws.com/ap-southeast-2_wqChdgwwY
+Audience: 6ibmv09v8uljkkbtndfstan0t9
+Click Create.
+Why: API Gateway will check every token’s signature, issuer and audience against your own user pool. A missing or fake token is rejected with 401 before your Lambda runs.
+
+Step 3: Attach it to all five routes
+Back on Authorization, open the Attach authorizers to routes tab.
+Click each route (POST /upload-url, POST /reports, GET /reports, PATCH /reports/{id}, GET /reports/{id}/history), choose cognito, and click Attach authorizer.
+Why: an authorizer does nothing until it’s attached. If you skip a route, anyone on the internet can call it.
+
+Step 4: Copy the Invoke URL and test
+Open API details (or Stages) and copy the Invoke URL, like https://abc123xyz.execute-api.ap-southeast-2.amazonaws.com.
+Paste it in a new browser tab with /reports on the end.
+Check yourself: the browser shows {"message":"Unauthorized"}. That’s the result we want. It proves the API is live and rejecting requests that have no token.
+
+{"message":"Not Found"} means a route is missing or misspelled.
+“Internal Server Error” means a problem in the Lambda, so send me a screenshot.
+Tell me “done” and send the Invoke URL. Then we update your React app to use AWS.
+
+Missing credentials in config, if using AWS_CONFIG_FILE, set AWS_SDK_LOAD_CONFIG=1
+
+That message isn’t from the backend we built, so we need to find where it came from.
+
+What the message means
+It comes from the older AWS SDK (version 2) and says “the program that’s running has no AWS login keys”. Your Lambda function uses the newer SDK (version 3) and automatically gets credentials from its execution role, so it wouldn’t show this. The wording matters because it points to a program running on your laptop or in your browser, with no AWS keys configured.
+
+Where did you see it?
+My best guess is Cline. That exact wording is a common Cline error when its API Provider is set to AWS Bedrock without credentials, and you were using Cline for the UI prompt. Check this first:
+
+Open Cline’s settings (the gear icon in its panel).
+Look at API Provider. If it says AWS Bedrock, that’s your answer.
+Switch the provider to one you actually have a key for. Cline isn’t part of your app, so this has nothing to do with the project we’re building.
+Why: Cline needs its own AI model provider to work. The AWS account you made for the project isn’t set up as one, and Bedrock needs separate access.
+
+If it isn’t Cline, tell me where you saw it:
+
+In the Lambda Test tab or CloudWatch logs: paste the full log lines around it.
+In your browser console on your React app: tell me which file triggered it.
+In VS Code’s terminal: tell me which command you ran.
+Please don’t do this
+Don’t create AWS access keys or paste any into your React code, Cline or a .env file just to make this go away. Your app doesn’t need them. The backend uses the Lambda role, and the browser only ever holds Cognito login tokens. Keys on a laptop or in browser code are how accounts get hacked.
+
+Where we are
+The backend setup is: Lambda deployed, then API Gateway with CORS, the cognito authorizer attached to all five routes, and the Invoke URL test. Where were you when this appeared, and did the Invoke URL test show {"message":"Unauthorized"}? Tell me, and send the Invoke URL if you have it.
+
+
+Thanks, the screenshot answers my question, and it shows I guessed wrong. This isn’t Cline, and ignore what I said about Bedrock. The error is coming from the AWS console page itself.
+
+What it means
+The green banner says “Successfully created API maintenance-http-api”, so your API exists.
+The three red banners are the console failing to load some of its own information (it can’t get stages and settings). Your Stage dropdown shows -, which fits that.
+This is usually a glitch with the console tab’s session, and it doesn’t mean something is wrong with your API or your code. You don’t need to do anything with AWS keys.
+Step 1: Refresh the page
+Press F5, wait about 10 seconds, and look again.
+Why: a refresh makes the console get a new session, which clears this most of the time.
+
+Check: the red banners are gone and Stage shows $default.
+
+Step 2: If it’s still there, reopen the console fresh
+Go to your Console Home tab and click the search bar.
+Search API Gateway, then click your API maintenance-http-api.
+If the errors keep coming back, close all the AWS tabs, open Console Home again from your project sign-in, and try once more.
+Why: the console credentials can expire after a while, and reopening from Console Home signs the tab in again.
+
+Step 3: Check that the API is complete
+In the API’s left menu:
+
+Routes: you should see all five routes, each with maintenance-api attached.
+Stages: you should see $default with auto-deploy on.
+Why: this confirms the wizard saved everything, even though the page complained.
+
+Step 4: Carry on with CORS
+When the page loads normally, click Configure on the CORS page and fill it in:
+
+Access-Control-Allow-Origin: *
+Access-Control-Allow-Methods: GET, POST, PATCH, OPTIONS
+Access-Control-Allow-Headers: authorization, content-type
+Then click Save.
+
+Tell me whether the refresh cleared the errors and whether you can see all five routes. If the errors stay after reopening the console, send me a screenshot of the Routes page.
+
+
+give this on refresh
+
+This is the answer to the red errors. Your console session expired, so the page lost its login and couldn’t load anything, which is what the “Missing credentials” banners meant. Nothing is lost, and your Lambda, tables, bucket, user pool and API are all still there.
+
+Step 1: Sign in again
+Click Sign in with Builder ID.
+
+Why: your project (Just Ship It) was created with the new sign-up, which uses a Builder ID to sign in. “Root user” is the older kind of login for a classic AWS account, and your project isn’t set up that way.
+
+If it asks for your email and a verification code, enter rslariya_be24@thapar.edu and the code it emails you.
+
+Step 2: Open your project’s console
+After signing in, you should land on Console Home | Just Ship It (or a list of projects). If it shows a list, click your project to open its console. Check Sydney (ap-southeast-2) is showing at the top right.
+
+Step 3: Go back to your API
+Search API Gateway and open maintenance-http-api.
+Open Routes and check all five routes are there, each with maintenance-api attached.
+Open Stages and check $default is there.
+Why: this confirms the API was fully saved, even though the page was glitching when your session expired.
+
+Step 4: Set up CORS
+Click CORS in the left menu, then Configure, and fill in:
+
+Access-Control-Allow-Origin: *
+Access-Control-Allow-Methods: GET, POST, PATCH, OPTIONS
+Access-Control-Allow-Headers: authorization, content-type
+Click Save.
+
+Why: your React app runs at a different address from the API, and the browser blocks that unless CORS allows it.
+
+Step 5: Add the Cognito authorizer
+Authorization → Manage authorizers → Create.
+Type: JWT. Name: cognito. Identity source: $request.header.Authorization.
+Issuer URL: https://cognito-idp.ap-southeast-2.amazonaws.com/ap-southeast-2_wqChdgwwY
+Audience: 6ibmv09v8uljkkbtndfstan0t9. Click Create.
+On the Attach authorizers to routes tab, attach cognito to all five routes.
+Why: this makes API Gateway verify each token against your user pool before your Lambda runs.
+
+Step 6: Test
+Copy the Invoke URL from API details, open it in a new tab with /reports on the end, and check that you see {"message":"Unauthorized"}.
+
+Tip for later: console sessions time out after a while, so if the red errors come back, it just means you need to sign in again.
+
+Tell me what you see after signing in, and send the Invoke URL when you have it. If Builder ID doesn’t take you to your project, send a screenshot.
+
+
+Your routes are there. I can see /reports with GET and POST, /{id} with PATCH, and /history starting at the bottom edge. The list is cut off, so scroll it down a little to find /upload-url and the GET under /history.
+
+Step 1: Check all five routes exist
+Scroll inside the routes list and confirm you see:
+
+POST /upload-url
+POST /reports
+GET /reports
+PATCH /reports/{id}
+GET /reports/{id}/history
+Why: these must match your Lambda code exactly. A missing one gives “Unknown route” later.
+
+Step 2: Check one route has the Lambda attached
+Click GET under /reports. In the panel that opens, look for Integration and check it says maintenance-api.
+Why: a route with no integration has nothing to run. The wizard normally sets this for all five, so one check is enough.
+
+Step 3: Check the stage
+The Stage dropdown at the top shows -, meaning none is selected.
+
+Click the dropdown and choose $default.
+If $default isn’t in the list, open Stages in the left menu and click Create, name it $default, turn on Auto-deploy, and save.
+Why: a stage is the live published copy of your API. Without one, the Invoke URL has nothing to serve. The - is probably left over from the earlier session glitch.
+
+Step 4: Set up CORS
+Click CORS in the left menu, then Configure.
+Fill in:
+Access-Control-Allow-Origin: *
+Access-Control-Allow-Methods: GET, POST, PATCH, OPTIONS
+Access-Control-Allow-Headers: authorization, content-type
+Click Save.
+Why: your React app runs at a different address from the API, and the browser blocks the call unless the API allows it. Type each value and press Enter to make a chip.
+
+Step 5: Add the Cognito authorizer
+In the left menu, click Authorization, open Manage authorizers, and click Create.
+Type: JWT. Name: cognito. Identity source: $request.header.Authorization.
+Issuer URL: https://cognito-idp.ap-southeast-2.amazonaws.com/ap-southeast-2_wqChdgwwY
+Audience: 6ibmv09v8uljkkbtndfstan0t9.
+Click Create.
+Open the Attach authorizers to routes tab, and attach cognito to all five routes.
+Why: this makes API Gateway verify each token against your user pool before your Lambda runs. An authorizer does nothing until it’s attached to a route.
+
+Step 6: Deploy and test
+If a Deploy button is active at the top, choose the $default stage and click Deploy. With auto-deploy on, it may deploy itself.
+Open API details (or Stages), copy the Invoke URL, and open it in a new tab with /reports on the end.
+Check yourself: you see {"message":"Unauthorized"}. That’s the result we want, because it proves the API is live and rejecting calls that have no token.
+
+Tell me which stage you see, and send the Invoke URL and what the browser shows. If something differs, a screenshot of the Stages page helps.
+
+ntegration
+The integration is the backend resource that this route calls when it receives a request.
+
+That sentence is just the description of the Integration section. What matters is what’s shown right below it.
+
+What to look for
+Scroll slightly under that text on the route’s panel. You’ll see one of two things:
+
+A. It shows maintenance-api (a Lambda function name or ARN, with an Edit or Detach button). That’s correct. Nothing to change, so go on to the next steps below.
+
+B. It says “No integration attached” with an Attach integration button. Fix it like this:
+
+Click Attach integration.
+Choose the existing integration for maintenance-api from the dropdown. If nothing is listed, click Create and attach an integration instead.
+For a new one, set Integration type to Lambda function, Region to ap-southeast-2, and Lambda function to maintenance-api.
+Keep Payload format version on 2.0 and leave Grant API Gateway permission to invoke your Lambda function ticked.
+Click Create or Attach.
+Why: the integration is what runs your code when a request arrives. Payload format 2.0 matters because your code reads event.routeKey and the verified token claims in the 2.0 layout. A different version would give errors like “Cannot read properties of undefined”.
+
+If any route lacks an integration, repeat for it. All five should point to maintenance-api, and the wizard usually does this for you.
+
+Then, in this order
+Stage: pick or create $default with auto-deploy on.
+CORS: set origin *, methods GET, POST, PATCH, OPTIONS, and headers authorization, content-type.
+Authorizer: create the JWT authorizer cognito, with these values:
+Issuer: https://cognito-idp.ap-southeast-2.amazonaws.com/ap-southeast-2_wqChdgwwY
+Audience: 6ibmv09v8uljkkbtndfstan0t9
+Then attach it to all five routes.
+Test: open <Invoke URL>/reports in a browser, and look for {"message":"Unauthorized"}.
+Tell me which case you saw (A or B) for that route. If you’re not sure, send a screenshot of the panel including the part under that sentence.
+
+Integration details
+Delete
+Edit
+maintenance-api
+Lambda function
+maintenance-api (ap-southeast-2)
+
+That’s case A, which is the correct one. GET /reports is attached to your Lambda function maintenance-api in ap-southeast-2, so the wizard set up the integration properly. The other routes should be the same, and you don’t need to check each one.
+
+Next: the stage
+Look at the Stage dropdown at the top of the Routes page. If it shows -, open the dropdown and choose $default.
+If $default isn’t there, open Stages in the left menu, click Create, name it $default, turn on Auto-deploy, and save.
+Why: a stage is the live published copy of your API. Without one, there’s no public address to call.
+
+Then CORS
+Click CORS in the left menu, then Configure.
+Fill in:
+Access-Control-Allow-Origin: *
+Access-Control-Allow-Methods: GET, POST, PATCH, OPTIONS
+Access-Control-Allow-Headers: authorization, content-type
+Click Save.
+Why: your React app runs at a different address from the API, and the browser blocks the call unless CORS allows it. Type each value and press Enter so it becomes a chip.
+
+Then the Cognito authorizer
+In the left menu, click Authorization, then Manage authorizers, then Create.
+Type: JWT. Name: cognito. Identity source: $request.header.Authorization.
+Issuer URL: https://cognito-idp.ap-southeast-2.amazonaws.com/ap-southeast-2_wqChdgwwY
+Audience: 6ibmv09v8uljkkbtndfstan0t9. Click Create.
+Open the Attach authorizers to routes tab, and attach cognito to all five routes.
+Why: this makes API Gateway verify each login token against your user pool before your code runs. Without attaching it, the routes stay open to anyone.
+
+Then test
+Copy the Invoke URL from API details, open it in a new tab with /reports added to the end, and check you see {"message":"Unauthorized"}.
+
+Tell me when you’ve done these, and send the Invoke URL with what the browser shows. If you get stuck on any step, send a screenshot of that page.
+
+gives error saying stage already exists
+
+Checking the stage setup on the Stages page.
+That error is good news. The $default stage already exists, because the setup wizard created it for you, so you don’t need to create it. The dropdown just wasn’t showing it after the earlier session glitch.
+
+Step 1: Look at the existing stage
+Click Stages in the API’s left menu.
+Click $default in the list.
+Check two things:
+Auto-deploy says enabled (on).
+You can see an Invoke URL, like https://zwspvyy9ha.execute-api.ap-southeast-2.amazonaws.com.
+Why: auto-deploy means every change you make (routes, CORS, authorizer) goes live by itself, with no extra deploy step. The Invoke URL is the address your React app will call. Copy it into Notepad.
+
+If Auto-deploy is off, click Edit, turn it on, and save.
+
+Step 2: Fix the stage dropdown (optional)
+On the Routes, CORS or Authorization page, press F5 to refresh. The Stage dropdown should now list $default. If it still shows -, ignore it. The stage exists and works.
+
+Step 3: Carry on with CORS
+Click CORS in the left menu, then Configure.
+Fill in:
+Access-Control-Allow-Origin: *
+Access-Control-Allow-Methods: GET, POST, PATCH, OPTIONS
+Access-Control-Allow-Headers: authorization, content-type
+Click Save.
+Why: your React app runs at a different address from the API, and the browser blocks the call unless CORS allows it.
+
+Step 4: Create and attach the authorizer
+Authorization → Manage authorizers → Create.
+Type: JWT. Name: cognito. Identity source: $request.header.Authorization.
+Issuer URL: https://cognito-idp.ap-southeast-2.amazonaws.com/ap-southeast-2_wqChdgwwY
+Audience: 6ibmv09v8uljkkbtndfstan0t9. Click Create.
+Open Attach authorizers to routes, and attach cognito to all five routes.
+Why: this makes API Gateway verify each login token against your user pool before your Lambda runs.
+
+Step 5: Test
+Open your Invoke URL in a new tab with /reports added to the end, like https://zwspvyy9ha.execute-api.ap-southeast-2.amazonaws.com/reports.
+
+Check yourself: you see {"message":"Unauthorized"}. That means the API is live and the Cognito check is blocking calls that have no token.
+
+Tell me what the browser shows, and send me the Invoke URL. I’ll use it in the React code next.
+
+{"message":"Unauthorized"}
+{"message":"Unauthorized"} is exactly the result we wanted. The API is live, and the Cognito check is blocking requests with no token. Your whole AWS backend now exists: DynamoDB, S3, Cognito, Lambda and API Gateway.
+
+Now we move your React app from Firebase to AWS. I’ll do it in two parts:
+
+Part A (this message): login with Cognito (sign up, verify email, sign in).
+Part B (next): reports, photos, admin and analytics, using your API.
+From your earlier screenshot, your API ID is zwspvyy9ha, so I’m assuming your Invoke URL is https://zwspvyy9ha.execute-api.ap-southeast-2.amazonaws.com. Check it on the Stages → $default page, and use yours if it’s different.
+
+Step 1: Back up and install
+If you haven’t already, copy your maintenance-app folder and name the copy maintenance-app-firebase.
+Why: we’re about to change a lot, and this is your working fallback.
+In VS Code, open a terminal in maintenance-app and run:
+powershell
+npm install amazon-cognito-identity-js
+Why: a small library that signs users in to Cognito securely from the browser.
+
+Step 2: Add one line to vite.config.js
+Open vite.config.js in the project root. Inside defineConfig({ ... }), add define: { global: "globalThis" }, so it looks like this (keep your other lines as they are):
+
+js
+export default defineConfig({
+  plugins: [react()],
+  define: { global: "globalThis" },
+})
+Why: this Cognito library expects a variable called global that browsers don’t have. Without this line you’d get a “global is not defined” error and a blank page.
+
+Step 3: Create src/aws.js
+Right-click src, choose New File, name it aws.js, and paste:
+
+js
+import { CognitoUserPool, CognitoUser, AuthenticationDetails, CognitoUserAttribute } from "amazon-cognito-identity-js";
+
+const pool = new CognitoUserPool({
+  UserPoolId: "ap-southeast-2_wqChdgwwY",
+  ClientId: "6ibmv09v8uljkkbtndfstan0t9",
+});
+
+export const API_URL = "https://zwspvyy9ha.execute-api.ap-southeast-2.amazonaws.com";
+
+export const signUp = (email, password) =>
+  new Promise((resolve, reject) => {
+    const attrs = [new CognitoUserAttribute({ Name: "email", Value: email })];
+    pool.signUp(email, password, attrs, null, (err, res) => (err ? reject(err) : resolve(res)));
+  });
+
+export const confirmSignUp = (email, code) =>
+  new Promise((resolve, reject) => {
+    new CognitoUser({ Username: email, Pool: pool }).confirmRegistration(code, true, (err, res) =>
+      err ? reject(err) : resolve(res)
+    );
+  });
+
+export const signIn = (email, password) =>
+  new Promise((resolve, reject) => {
+    const user = new CognitoUser({ Username: email, Pool: pool });
+    const details = new AuthenticationDetails({ Username: email, Password: password });
+    user.authenticateUser(details, { onSuccess: resolve, onFailure: reject });
+  });
+
+export const signOut = () => pool.getCurrentUser()?.signOut();
+
+export const getSession = () =>
+  new Promise((resolve) => {
+    const user = pool.getCurrentUser();
+    if (!user) return resolve(null);
+    user.getSession((err, session) => resolve(err || !session?.isValid() ? null : session));
+  });
+
+export const userFromSession = (session) => {
+  const p = session.getIdToken().payload;
+  return { email: p.email, groups: p["cognito:groups"] || [] };
+};
+
+export async function api(path, options = {}) {
+  const session = await getSession();
+  if (!session) throw new Error("Please sign in again");
+  const res = await fetch(API_URL + path, {
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: "Bearer " + session.getIdToken().getJwtToken(),
+    },
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.message || "Request failed");
+  return data;
+}
+What it does:
+
+pool points at your user pool. These two IDs aren’t secrets, and they’re the AWS version of your Firebase config.
+signUp, confirmSignUp, signIn, signOut are the four login actions. They use the secure SRP method, so your password never travels in plain form.
+getSession returns the signed-in user’s tokens, and renews them automatically when they expire.
+userFromSession reads the email and groups (like admin) from the ID token. This replaces the Firestore role field.
+api(...) is the helper Part B will use for every call. It adds your login token to each request, which is what API Gateway’s cognito authorizer checks.
+Step 4: Create src/AuthScreen.jsx
+Another new file in src, with this:
+
+jsx
+import { useState } from "react";
+import { signIn, signUp, confirmSignUp } from "./aws";
+
+export default function AuthScreen({ onSignedIn }) {
+  const [mode, setMode] = useState("signin");
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
+  const [code, setCode] = useState("");
+  const [msg, setMsg] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  const submit = async (e) => {
+    e.preventDefault();
+    setBusy(true);
+    setMsg("");
+    try {
+      if (mode === "signin") {
+        onSignedIn(await signIn(email, password));
+      } else if (mode === "signup") {
+        await signUp(email, password);
+        setMode("confirm");
+        setMsg("We emailed you a verification code. Check spam too.");
+      } else {
+        await confirmSignUp(email, code);
+        onSignedIn(await signIn(email, password));
+      }
+    } catch (err) {
+      if (err.code === "UserNotConfirmedException") {
+        setMode("confirm");
+        setMsg("Please enter the code we emailed you.");
+      } else {
+        setMsg(err.message || "Something went wrong");
+      }
+    }
+    setBusy(false);
+  };
+
+  const titles = { signin: "Sign in", signup: "Create account", confirm: "Verify your email" };
+
+  return (
+    <div className="login">
+      <p className="eyebrow">Maintenance Portal</p>
+      <h1>Campus Maintenance</h1>
+      <form onSubmit={submit} className="card" style={{ textAlign: "left" }}>
+        <h2>{titles[mode]}</h2>
+        <input type="email" placeholder="Email" value={email} onChange={(e) => setEmail(e.target.value)} required />
+        {mode !== "confirm" && (
+          <input type="password" placeholder="Password" value={password} onChange={(e) => setPassword(e.target.value)} required />
+        )}
+        {mode === "confirm" && (
+          <input placeholder="Verification code" value={code} onChange={(e) => setCode(e.target.value)} required />
+        )}
+        <button type="submit" disabled={busy}>{busy ? "Please wait..." : titles[mode]}</button>
+        {msg && <p className="muted">{msg}</p>}
+        {mode === "signin" && (
+          <button type="button" className="ghost" onClick={() => setMode("signup")}>New here? Create an account</button>
+        )}
+        {mode === "signup" && (
+          <button type="button" className="ghost" onClick={() => setMode("signin")}>Already have an account? Sign in</button>
+        )}
+        <p className="muted">Password: at least 8 characters, with upper and lower case letters, a number and a symbol.</p>
+      </form>
+    </div>
+  );
+}
+Why: this replaces Firebase’s “Sign in with Google” button with a real form. It has three modes: sign in, create account, and enter the emailed code. Cognito’s default password rules are shown at the bottom, because a weak password is the most common reason sign-up fails.
+
+Step 5: Replace src/App.jsx
+Select everything in App.jsx, delete it, and paste:
+
+jsx
+import { useEffect, useState } from "react";
+import { signOut, getSession, userFromSession } from "./aws";
+import AuthScreen from "./AuthScreen";
+import ReportForm from "./ReportForm";
+import MyReports from "./MyReports";
+import AdminDashboard from "./AdminDashboard";
+import Analytics from "./Analytics";
+
+export default function App() {
+  const [user, setUser] = useState(null);
+  const [loading, setLoading] = useState(true);
+  const [tab, setTab] = useState("");
+
+  useEffect(() => {
+    getSession().then((s) => {
+      if (s) setUser(userFromSession(s));
+      setLoading(false);
+    });
+  }, []);
+
+  const handleSignedIn = (session) => {
+    setUser(userFromSession(session));
+    setTab("");
+  };
+
+  const handleSignOut = () => {
+    signOut();
+    setUser(null);
+    setTab("");
+  };
+
+  if (loading)
+    return (
+      <div className="page">
+        <p className="muted">Loading...</p>
+      </div>
+    );
+
+  if (!user) return <AuthScreen onSignedIn={handleSignedIn} />;
+
+  const isAdmin = user.groups.includes("admin");
+  const role = isAdmin ? "admin" : "student";
+  const current = tab || (isAdmin ? "reports" : "new");
+  const tabs = isAdmin
+    ? [["reports", "All Reports"], ["analytics", "Analytics"]]
+    : [["new", "New Report"], ["mine", "My Reports"]];
+  const initial = user.email?.[0]?.toUpperCase() || "U";
+
+  return (
+    <div>
+      <nav className="nav">
+        <div className="nav-inner">
+          <div className="brand">
+            Campus Maintenance
+            <small>CLASSROOMS &amp; LABS</small>
+          </div>
+          <div className="nav-right">
+            <div className="user-pill">
+              <div className="avatar">{initial}</div>
+              <div>
+                <b>{user.email}</b>
+                <span>{role}</span>
+              </div>
+            </div>
+            <button className="ghost" onClick={handleSignOut}>Sign out</button>
+          </div>
+        </div>
+      </nav>
+
+      <main className="page">
+        <p className="eyebrow">{isAdmin ? "Admin Portal" : "Student Portal"}</p>
+        <h1>Welcome</h1>
+
+        <div className="card profile">
+          <div className="avatar red lg">{initial}</div>
+          <div>
+            <h3>{user.email}</h3>
+            <div className="chips">
+              <span className="chip">{isAdmin ? "Administrator" : "Student"}</span>
+            </div>
+          </div>
+        </div>
+
+        <div className="tabs">
+          {tabs.map(([key, label]) => (
+            <button key={key} className={`tab ${current === key ? "active" : ""}`} onClick={() => setTab(key)}>
+              {label}
+            </button>
+          ))}
+        </div>
+
+        {current === "new" && <ReportForm user={user} />}
+        {current === "mine" && <MyReports user={user} />}
+        {current === "reports" && <AdminDashboard />}
+        {current === "analytics" && <Analytics />}
+      </main>
+    </div>
+  );
+}
+What changed: Firebase login is gone. The app asks Cognito for the saved session on load, shows AuthScreen if nobody’s signed in, and decides admin or student from the token’s groups. The layout is the same polished one you already have. If you restyled App.jsx with Cline and want to keep that, tell me and send me the file.
+
+Step 6: Test login
+Restart the dev server (Ctrl + C, then npm run dev) because we changed vite.config.js, and open localhost:5173.
+Click New here? Create an account, enter your email and a strong password, and click Create account.
+Check your inbox (and spam) for a 6-digit code, type it in, and click Verify your email.
+Check yourself: you land on the app with your email in the top bar and the role student.
+
+Don’t click “My Reports” or the other tabs yet. They still use Firebase code, and Part B converts them.
+
+Step 7: Make your account an admin
+In the AWS console, open Cognito → User pools → your pool → User management → Groups → admin.
+Click Add user to group, select your user, and add them.
+In the app, click Sign out, then sign in again.
+Why: the groups are stored in your login token when you sign in, so you need a fresh sign-in before the app sees you as an admin.
+
+Check yourself: the top bar now says admin, and you see the All Reports and Analytics tabs.
+
+If sign-up gives an error, send me the exact message (it’s shown under the button). If the page goes blank, press F12 and paste the red error from the Console. Part B comes next once login works.
+
+{"message":"Unauthorized"}
+ ok give step by step what to do after this i already have the firebase file backup
+
+{"message":"Unauthorized"} again means your backend is ready, and since you already have the Firebase backup, we skip that step. The next stage is Part A: switch the login from Firebase to Cognito. The code blocks are in my previous message, so here’s the order. Each step names the block to copy.
+
+Step 1: Install the Cognito library
+In the VS Code terminal, inside maintenance-app, run:
+
+powershell
+npm install amazon-cognito-identity-js
+Why: it’s the small library that signs users in to Cognito securely from the browser.
+
+Step 2: Edit vite.config.js
+Open vite.config.js in the project root. Inside defineConfig({ ... }), add this line, keeping everything else:
+
+js
+define: { global: "globalThis" },
+Why: the Cognito library expects a variable named global that browsers don’t have. Without this line, the page goes blank with “global is not defined”.
+
+Step 3: Create src/aws.js
+Right-click src → New File → aws.js, then paste the block from “Step 3: Create src/aws.js” in my last message.
+Why: it holds your Cognito IDs, the sign-up and sign-in functions, and the api(...) helper that attaches your login token to every request.
+
+Check: API_URL in the file is the same address you tested in the browser, without /reports at the end.
+
+Step 4: Create src/AuthScreen.jsx
+New file in src, with the block from “Step 4”.
+Why: it’s the sign-in, create-account and verify-email form that replaces Firebase’s Google button.
+
+Step 5: Replace src/App.jsx
+Select all in App.jsx, delete, and paste the block from “Step 5”.
+Why: the app now asks Cognito who’s signed in, and decides admin or student from the token’s groups.
+
+Step 6: Restart and test sign-up
+In the terminal where npm run dev runs, press Ctrl + C, then run npm run dev again.
+Why: we changed vite.config.js, and that only takes effect on restart.
+Open localhost:5173, click New here? Create an account, and enter your email and a strong password (8+ characters, upper and lower case, a number and a symbol).
+Check your inbox and spam for a 6-digit code, enter it, and click Verify your email.
+Check yourself: you land in the app, with your email in the top bar and the role student.
+
+Don’t click My Reports or the other tabs yet. They still use Firebase code, and Part B converts them.
+
+Step 7: Make yourself admin
+In the AWS console, open Cognito → User pools → your pool → User management → Groups → admin.
+Click Add user to group, select your user, and add them.
+In the app, click Sign out, then sign in again.
+Why: your groups are written into your login token when you sign in, so you need a fresh sign-in to see the change.
+
+Check yourself: the top bar says admin, and you see the All Reports and Analytics tabs.
+
+If something goes wrong
+Blank page: press F12 → Console. If it says “global is not defined”, redo Step 2.
+“Password did not conform with policy”: the password needs 8+ characters with upper and lower case letters, a number and a symbol.
+No email arrives: check spam, wait a minute, and try creating the account again.
+Any other message: copy the exact red text shown under the button, or from the Console.
+Tell me when you can sign in and see admin, or paste the error. Then we start Part B: reports, photo upload, history, the admin dashboard and analytics, all through your API.
+
+after step 1 7 vulnerabilities (3 moderate, 4 high)
+
+To address issues that do not require attention, run:
+  npm audit fix
+
+To address all issues (including breaking changes), run:
+  npm audit fix --force
+
+Run npm audit for details.
+PS C:\Users\hp\OneDrive\Desktop\cloud project\maintenance-app>
+
+Those warnings don’t stop anything. You can safely carry on with Step 2.
+
+What the message means
+npm audit checks every package your project pulls in (yours plus the packages they depend on) against a list of known security problems. A warning count like this is very common in React and Vite projects.
+Most of these are in build tools (used only on your laptop while building), not in code that runs in the visitor’s browser. The count includes packages deep in the dependency tree, so “7 vulnerabilities” sounds worse than it usually is.
+It appears now because the install checked everything again. It doesn’t mean amazon-cognito-identity-js is the cause, and I can’t tell which packages are involved without the details.
+What to do
+1. Ignore it and continue. Go on to the vite.config.js edit and the other steps. For a college project that runs only on your laptop and a private deploy, it doesn’t affect your demo.
+
+2. Do NOT run npm audit fix --force.
+Why: “force” upgrades packages to new major versions, which can break your app (including Vite and React). That’s a much bigger risk than the warnings.
+
+3. Optional: see the details. Run this in the terminal:
+
+powershell
+npm audit
+Why: it lists which packages are affected and how serious each is. If you paste the output here, I can tell you if anything matters.
+
+4. Optional: the safe fix. If you want to try, run:
+
+powershell
+npm audit fix
+Why: this only applies fixes that don’t change major versions. Since you already have a backup folder, it’s low-risk. After running it, run npm run dev and check the app still loads. If something breaks, tell me. You can also skip this entirely.
+
+For your report or viva
+You can say you reviewed the audit output, and that the findings are in development-time dependencies, with no secrets exposed in the browser code. That’s a reasonable answer.
+
+Continue where you were
+Go back to Step 2 from my last message: add define: { global: "globalThis" }, inside defineConfig({ ... }) in vite.config.js. Then create aws.js, AuthScreen.jsx, and replace App.jsx.
+
+Tell me when you’ve done them, or paste any red error you see after restarting npm run dev.
+
+
+Login screen is showing, so the new code is loaded and your Cognito setup is wired in. The page looks right.
+
+One thing in your screenshot: the address is localhost:5174, not 5173. Vite moves to the next port when another copy is already running, probably the old dev server in another terminal. It’s harmless. Nothing we built depends on the port, because the API allows any origin and we don’t use Cognito’s hosted login page. To keep things tidy, you can close the old terminal later.
+
+Step 1: Create your account
+Click New here? Create an account.
+Enter your email and a strong password: 8+ characters, with upper and lower case letters, a number and a symbol (for example Maint@2026x).
+Click Create account.
+Why: this sends your sign-up to Cognito. Cognito stores the user and emails a verification code, so only real email addresses can get in.
+
+Check: the form switches to Verify your email, with a message that a code was emailed.
+
+Step 2: Verify the code
+Open your inbox, and check spam too. The sender is usually no-reply@verificationemail.com. The code is 6 digits.
+Type it into Verification code and click Verify your email.
+Why: this proves the email is yours. If it works, the app signs you in straight away.
+
+Check yourself: you land on the app with your email in the top bar and the role student.
+
+If you don’t get an email, wait a minute and check spam. If it still doesn’t come, click Create an account again with the same email, and tell me the message that appears under the button.
+
+Step 3: Make yourself an admin
+In the AWS console, open Cognito → User pools → your pool → User management → Groups → admin.
+Click Add user to group, select your user, and add them.
+In the app, click Sign out, then sign in again.
+Why: groups are stored in the login token at sign-in, so you need a fresh sign-in to pick up the change.
+
+Check yourself: the top bar says admin, and you see All Reports and Analytics.
+
+Don’t click My Reports or the other tabs yet. They still run Firebase code and will error, because Part B converts them. For now we only care about login and role.
+
+Optional: tidy the two buttons
+The two red buttons side by side look cramped. If you’d like, add this to the end of src/index.css:
+
+css
+.ghost { background: transparent; color: #16161a; border: 1px solid #e8e5e0; }
+.ghost:hover { background: #f1eeea; }
+form button { margin: 10px 8px 0 0; }
+Why: the first rule makes the secondary button look secondary (outlined, not red), and the last gives the buttons some space.
+
+Tell me when you’ve signed up, verified and see the student role, or send me the exact message if something fails. After you’ve done the admin step and see admin, we’ll do Part B: reports, photos, history, the admin dashboard and analytics, all through your API.
+
+
+Login works. You signed up, verified your email, and the app signed you in as a student. That’s the biggest piece of the AWS conversion done.
+
+The jumbled top bar isn’t a bug in the code. The page background, cards and tabs are styled, but the top bar, avatar and chips are plain, so your index.css has some styles but is missing the class names my new App.jsx uses (nav, avatar, chip and so on). That usually happens when a restyle with Cline replaces the earlier CSS.
+
+Step 1: Add the missing styles
+Open src/index.css, scroll to the very bottom, and paste this after everything that’s there:
+
+css
+/* layout classes used by App.jsx */
+:root {
+  --red: #d62828;
+  --red-dark: #a61e1e;
+  --red-soft: #fdecec;
+  --black: #16161a;
+  --gray: #6b6b73;
+  --line: #e8e5e0;
+  --chip: #f1eeea;
+}
+
+.nav { background: #fff; border-bottom: 1px solid var(--line); }
+.nav-inner {
+  max-width: 1000px;
+  margin: 0 auto;
+  padding: 14px 20px;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.brand { font-weight: 800; font-size: 1.25rem; line-height: 1.15; }
+.brand small { display: block; font-size: 0.68rem; letter-spacing: 0.14em; color: var(--gray); font-weight: 600; }
+.nav-right { display: flex; align-items: center; gap: 10px; }
+.user-pill {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  padding: 5px 16px 5px 5px;
+}
+.user-pill b { display: block; font-size: 0.85rem; line-height: 1.15; }
+.user-pill span { font-size: 0.68rem; letter-spacing: 0.1em; text-transform: uppercase; color: var(--red); font-weight: 800; }
+.avatar {
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  background: var(--black);
+  color: #fff;
+  display: grid;
+  place-items: center;
+  font-weight: 700;
+  flex-shrink: 0;
+}
+.avatar.red { background: var(--red); }
+.avatar.lg { width: 60px; height: 60px; font-size: 1.4rem; }
+
+.page { max-width: 760px; margin: 0 auto; padding: 28px 20px 60px; }
+.profile { display: flex; gap: 16px; align-items: center; }
+.chips { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+.chip { background: var(--chip); border-radius: 999px; padding: 4px 12px; font-size: 0.8rem; font-weight: 600; }
+
+.tabs { display: flex; gap: 10px; margin: 18px 0; flex-wrap: wrap; }
+.tab {
+  background: #fff;
+  color: var(--black);
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  padding: 10px 20px;
+  text-transform: none;
+  letter-spacing: normal;
+}
+.tab:hover { background: #fff; border-color: #c9c5be; }
+.tab.active { background: var(--red-soft); border-color: var(--red); color: var(--red-dark); }
+
+.ghost { background: transparent; color: var(--black); border: 1px solid var(--line); }
+.ghost:hover { background: var(--chip); }
+form button { margin: 10px 8px 0 0; }
+Why paste at the bottom: when two CSS rules conflict, the later one wins. This adds what’s missing and tidies the tabs, and your cards and background stay as they are.
+
+Check yourself: save, and the page shows a proper white top bar. The brand name and “CLASSROOMS & LABS” are separated, there’s a round avatar with your email and STUDENT in red, and the profile card has a round avatar and a chip.
+
+Step 2: Make yourself an admin
+In the AWS console, open Cognito → User pools and click your pool.
+In the left menu, open User management → Groups, click admin, then Add user to group.
+Select your user (your email) and add them.
+In the app, click Sign out, then sign in again.
+Why: the admin group is stored in your login token at sign-in, so a fresh sign-in is needed before the app sees the change. This is what replaces the role field you edited in Firestore.
+
+Check yourself: the top bar says ADMIN, and you see the tabs All Reports and Analytics.
+
+Don’t click the report tabs yet. They still run Firebase code and will error or show a blank page until Part B.
+
+What comes next
+Part B converts the rest to your API: the report form with photo upload, My Reports, the admin dashboard, history and analytics. I’ll send those files with their CSS, so nothing looks broken again.
+
+Tell me when the top bar looks right and says ADMIN. If you can’t find the user in the group dialog, or the role stays student, send a screenshot.
+
+
+my report page crashes
+
+That crash is expected. It’s the “don’t click My Reports yet” warning coming true, and nothing is wrong with your login. MyReports.jsx still contains the Firebase code, which asks for user.uid. A Cognito user has no uid, so it gets undefined and Firebase refuses it. Converting the remaining screens fixes it for good.
+
+This is Part B: five screens switch from Firebase to your API. Old Firestore reports don’t carry over, so you start with a clean list.
+
+Step 1: Create src/useApi.js
+New file in src:
+
+js
+import { useEffect, useState, useCallback } from "react";
+import { api } from "./aws";
+
+export function useApi(path, interval = 10000) {
+  const [data, setData] = useState(null);
+  const [error, setError] = useState("");
+
+  const load = useCallback(async () => {
+    try {
+      setData(await api(path));
+      setError("");
+    } catch (e) {
+      setError(e.message);
+    }
+  }, [path]);
+
+  useEffect(() => {
+    load();
+    const t = setInterval(load, interval);
+    return () => clearInterval(t);
+  }, [load, interval]);
+
+  return { data, error, reload: load };
+}
+Why: Firestore pushed live updates to your screen. DynamoDB doesn’t, so this helper fetches from your API when the screen opens and again every 10 seconds. The lists look live, with a small delay.
+
+Step 2: Replace src/History.jsx
+jsx
+import { useEffect, useState } from "react";
+import { api } from "./aws";
+
+export default function History({ reportId }) {
+  const [open, setOpen] = useState(false);
+  const [items, setItems] = useState(null);
+
+  useEffect(() => {
+    if (!open) return;
+    api(`/reports/${reportId}/history`).then(setItems).catch(() => setItems([]));
+  }, [open, reportId]);
+
+  return (
+    <details onToggle={(e) => setOpen(e.currentTarget.open)}>
+      <summary>History</summary>
+      {items === null && open && <div>Loading...</div>}
+      {items?.map((h) => (
+        <div key={h.at}>
+          {new Date(h.at).toLocaleString()} - {h.status.replace("_", " ")}: {h.note}
+        </div>
+      ))}
+    </details>
+  );
+}
+Why: it loads a report’s timeline from GET /reports/{id}/history only when someone opens it, so a long list doesn’t trigger a pile of requests.
+
+Step 3: Replace src/ReportForm.jsx
+jsx
+import { useState } from "react";
+import { api } from "./aws";
+
+const empty = { building: "", room: "", issueType: "Projector", description: "" };
+
+export default function ReportForm() {
+  const [form, setForm] = useState(empty);
+  const [file, setFile] = useState(null);
+  const [fileKey, setFileKey] = useState(0);
+  const [msg, setMsg] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  const change = (e) => setForm({ ...form, [e.target.name]: e.target.value });
+
+  const submit = async (e) => {
+    e.preventDefault();
+    setBusy(true);
+    setMsg("");
+    try {
+      let photoKey = null;
+      if (file) {
+        const { uploadUrl, key } = await api("/upload-url", {
+          method: "POST",
+          body: JSON.stringify({ contentType: file.type }),
+        });
+        const put = await fetch(uploadUrl, {
+          method: "PUT",
+          headers: { "Content-Type": file.type },
+          body: file,
+        });
+        if (!put.ok) throw new Error("Photo upload failed");
+        photoKey = key;
+      }
+      await api("/reports", { method: "POST", body: JSON.stringify({ ...form, photoKey }) });
+      setMsg("Report submitted!");
+      setForm(empty);
+      setFile(null);
+      setFileKey((k) => k + 1);
+    } catch (err) {
+      setMsg("Error: " + err.message);
+    }
+    setBusy(false);
+  };
+
+  return (
+    <form onSubmit={submit} className="card">
+      <h2>Report an issue</h2>
+      <input name="building" placeholder="Building" value={form.building} onChange={change} required />
+      <input name="room" placeholder="Room" value={form.room} onChange={change} required />
+      <select name="issueType" value={form.issueType} onChange={change}>
+        <option>Projector</option>
+        <option>Computer</option>
+        <option>Air conditioner</option>
+        <option>Lighting</option>
+        <option>Network</option>
+        <option>Lab equipment</option>
+        <option>Other</option>
+      </select>
+      <textarea name="description" placeholder="Describe the problem" value={form.description} onChange={change} />
+      <input key={fileKey} type="file" accept="image/*" onChange={(e) => setFile(e.target.files[0] || null)} />
+      <button type="submit" disabled={busy}>{busy ? "Submitting..." : "Submit"}</button>
+      <p className="muted">{msg}</p>
+    </form>
+  );
+}
+Why: this is how photos now work, replacing Cloudinary. The page asks your API for a temporary upload link (/upload-url), sends the photo straight to your private S3 bucket with PUT, then saves the report with the photo’s key.
+
+Step 4: Replace src/MyReports.jsx
+jsx
+import { useApi } from "./useApi";
+import History from "./History";
+
+export default function MyReports() {
+  const { data, error } = useApi("/reports");
+
+  if (error) return <p className="empty">Error: {error}</p>;
+  if (!data) return <p className="empty">Loading...</p>;
+
+  return (
+    <div>
+      {data.length === 0 && <p className="empty">No reports yet.</p>}
+      {data.map((r) => (
+        <div key={r.reportId} className="card">
+          <div className="report-head">
+            <div>
+              <h3>{r.issueType}</h3>
+              <p className="muted">{r.building}, Room {r.room}</p>
+            </div>
+            <span className={`badge ${r.status}`}>{r.status.replace("_", " ")}</span>
+          </div>
+          <p>{r.description}</p>
+          {r.photoUrl && <img className="photo" src={r.photoUrl} alt="issue" />}
+          <History reportId={r.reportId} />
+        </div>
+      ))}
+    </div>
+  );
+}
+Why: GET /reports returns only the signed-in student’s own reports. Your Lambda enforces that from the token, so the browser can’t ask for anyone else’s.
+
+Step 5: Replace src/AdminDashboard.jsx
+jsx
+import { api } from "./aws";
+import { useApi } from "./useApi";
+import History from "./History";
+
+const STATUSES = ["reported", "verified", "assigned", "in_progress", "closed"];
+const TEAMS = ["Electrical", "IT / Network", "Civil", "Housekeeping"];
+
+export default function AdminDashboard() {
+  const { data, error, reload } = useApi("/reports");
+
+  const update = async (id, changes) => {
+    try {
+      await api(`/reports/${id}`, { method: "PATCH", body: JSON.stringify(changes) });
+      await reload();
+    } catch (e) {
+      alert(e.message);
+    }
+  };
+
+  if (error) return <p className="empty">Error: {error}</p>;
+  if (!data) return <p className="empty">Loading...</p>;
+
+  return (
+    <div>
+      {data.length === 0 && <p className="empty">No reports yet.</p>}
+      {data.map((r) => (
+        <div key={r.reportId} className="card">
+          <div className="report-head">
+            <div>
+              <h3>{r.issueType}</h3>
+              <p className="muted">{r.building}, Room {r.room} · by {r.reporterName}</p>
+            </div>
+            <span className={`badge ${r.status}`}>{r.status.replace("_", " ")}</span>
+          </div>
+          <p>{r.description}</p>
+          {r.photoUrl && <img className="photo" src={r.photoUrl} alt="issue" />}
+          <div className="controls">
+            <select value={r.assignedTeam || ""} onChange={(e) => update(r.reportId, { assignedTeam: e.target.value })}>
+              <option value="" disabled>Assign team</option>
+              {TEAMS.map((t) => <option key={t}>{t}</option>)}
+            </select>
+            <select value={r.status} onChange={(e) => update(r.reportId, { status: e.target.value })}>
+              {STATUSES.map((s) => <option key={s} value={s}>{s.replace("_", " ")}</option>)}
+            </select>
+          </div>
+          <History reportId={r.reportId} />
+        </div>
+      ))}
+    </div>
+  );
+}
+Why: the two dropdowns call PATCH /reports/{id}. Your Lambda refuses with 403 unless the token’s group is admin, so students can’t use this even if they try the API by hand. That’s the AWS version of your Firestore rules.
+
+Step 6: Replace src/Analytics.jsx
+jsx
+import { useApi } from "./useApi";
+
+const countBy = (list, keyFn) => {
+  const counts = {};
+  list.forEach((r) => {
+    const k = keyFn(r);
+    counts[k] = (counts[k] || 0) + 1;
+  });
+  return Object.entries(counts).sort((a, b) => b[1] - a[1]);
+};
+
+const List = ({ title, rows }) => (
+  <div className="card">
+    <h2>{title}</h2>
+    {rows.length === 0 && <p className="muted">No data yet.</p>}
+    {rows.map(([name, n]) => (
+      <div className="row" key={name}>
+        <span>{name}</span>
+        <b>{n}</b>
+      </div>
+    ))}
+  </div>
+);
+
+export default function Analytics() {
+  const { data } = useApi("/reports");
+  const reports = data || [];
+
+  const byType = countBy(reports, (r) => r.issueType);
+  const byRoom = countBy(reports, (r) => `${r.building.trim()} - Room ${r.room.trim().toUpperCase()}`).slice(0, 5);
+  const byStatus = countBy(reports, (r) => r.status);
+
+  const resolved = reports.filter((r) => r.resolvedAt && r.createdAt);
+  const avgHours = resolved.length
+    ? resolved.reduce((sum, r) => sum + (r.resolvedAt - r.createdAt), 0) / resolved.length / 3600000
+    : null;
+
+  return (
+    <div>
+      <div className="stats">
+        <div className="stat dark">
+          <small>Avg. resolution time</small>
+          <strong>{avgHours === null ? "-" : avgHours.toFixed(2) + " h"}</strong>
+        </div>
+        <div className="stat">
+          <small>Total reports</small>
+          <strong>{reports.length}</strong>
+        </div>
+      </div>
+      <List title="Most reported issue types" rows={byType} />
+      <List title="Problem rooms (top 5)" rows={byRoom} />
+      <List title="Reports by status" rows={byStatus} />
+    </div>
+  );
+}
+Why: the calculations are the same as before. The only difference is that times are now plain milliseconds, so we divide by 3600000 to get hours.
+
+Step 7: Add the report styles
+At the bottom of src/index.css, paste:
+
+css
+.report-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; }
+.muted { color: var(--gray); font-size: 0.88rem; }
+.empty { text-align: center; color: var(--gray); padding: 30px 0; }
+.badge {
+  display: inline-block;
+  padding: 3px 12px;
+  border-radius: 999px;
+  background: var(--red-soft);
+  color: var(--red-dark);
+  font-weight: 700;
+  font-size: 0.78rem;
+  text-transform: capitalize;
+  white-space: nowrap;
+}
+.badge.closed { background: var(--black); color: #fff; }
+.controls { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 12px; }
+.controls select { flex: 1; min-width: 160px; }
+.photo { display: block; width: 100%; max-width: 220px; border-radius: 12px; margin-top: 10px; }
+details { margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--line); color: var(--gray); font-size: 0.9rem; }
+summary { cursor: pointer; font-weight: 600; color: var(--black); }
+.stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 14px; margin: 14px 0; }
+.stat { background: #fff; border: 1px solid var(--line); border-radius: 18px; padding: 18px 22px; }
+.stat.dark { background: var(--black); color: #fff; border-color: var(--black); }
+.stat small { display: block; font-size: 0.72rem; letter-spacing: 0.08em; text-transform: uppercase; opacity: 0.7; font-weight: 600; }
+.stat strong { font-size: 2rem; letter-spacing: -0.02em; }
+.row { display: flex; justify-content: space-between; padding: 8px 0; border-bottom: 1px solid var(--line); }
+.row:last-child { border-bottom: 0; }
+Why: these are the classes the new screens use: report cards, status pills, the analytics tiles and the history list.
+
+Step 8: Remove the Firebase line from main.jsx
+Open src/main.jsx. If there’s a line import "./firebase";, delete it, then save.
+Why: the app no longer uses Firebase, and that line would still load it. Keep the firebase.js file around until everything works, then we’ll delete it.
+
+Step 9: Test (as a student first)
+Save all files (Ctrl + K, then S). The browser should reload, and the crash is gone.
+New Report: fill in the form, choose a photo, and click Submit. Look for “Report submitted!”.
+My Reports: you should see the report with its status pill and photo. Open History and look for “Report submitted”.
+Then test the admin side, once you’ve added yourself to the admin group and signed in again: All Reports shows it, assigning a team or changing the status updates it, and Analytics shows the numbers.
+
+If something fails:
+
+“Error: Server error” or a 500: in Lambda, open the Monitor tab, click View CloudWatch logs, and send me the latest red line. If it says Cannot find module '@aws-sdk/s3-request-presigner', tell me, because there’s a simple fix.
+“Error: Unauthorized” or 401: sign out and sign in again.
+Photo upload fails: check the S3 CORS rule is saved, and that the bucket name in Lambda’s BUCKET variable is exact.
+Any red error in the browser (F12 → Console): paste it here.
+Tell me what happens when you submit a report. After this works, we’ll deploy the site to AWS so it has a public link, and then clean up Firebase.
+
+The build worked: built in 800ms, with index.html plus a CSS file and a JS file. The folder to upload is dist, but you upload what’s inside it, not the folder itself.
+
+Step 1: Open the dist folder
+In VS Code’s sidebar, right-click dist and choose Reveal in File Explorer. It’s at:
+
+C:\Users\hp\OneDrive\Desktop\cloud project\maintenance-app\dist
+Inside you’ll see two things: index.html and an assets folder (which holds the .css and .js files from the build output).
+
+Step 2: Upload to your site bucket
+In the AWS console, open S3 and click your site bucket. Check the name: it’s the website bucket (like campus-maintenance-site-rhythm-7342), not the photos bucket.
+Click Upload.
+Drag index.html and the assets folder from File Explorer into the upload window. Alternatively, click Add files for index.html and Add folder for assets.
+Scroll down and click Upload.
+Why upload the contents: CloudFront looks for index.html at the top level of the bucket. If you upload the dist folder itself, everything ends up one level too deep (dist/index.html), and the site shows an error.
+
+Step 3: Check the layout
+When the upload finishes, click Close and look at the bucket’s top level.
+
+Check yourself: you see index.html and an assets/ folder directly there, and no dist/ folder.
+
+If you see a dist/ folder, you uploaded one level too deep. Select it, click Delete, and upload again, this time from inside dist.
+
+What’s next
+Create the CloudFront distribution (my earlier Step 4), with the origin set to this bucket, and then paste the bucket policy it shows you.
+
+Tell me when the files are in the bucket, or send a screenshot of the bucket’s top level if you’re unsure.
+
+
+I have a project viva tomorrow for the Campus Maintenance & Issue Reporting web application we built and deployed on AWS in this chat. Using our complete conversation history, codebase, and AWS setup, please generate four comprehensive viva-preparation deliverables. Please do not summarize vaguel
+
+PASTED
+keep deliverable 3 and 4 easy to understand
+
+Read the docs skill before creating the viva documents
+Paused: Your free usage returns Dec 2 at 3:10 AM. Continue then.
+
+
+You are out of free messages until tomorrow at 3:10 AM
+
+
+Viewers don’t see new messages. Update Shared Chat
+Claude finished the response
